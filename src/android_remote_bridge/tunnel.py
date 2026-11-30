@@ -178,7 +178,7 @@ def _run_loop(config: dict[str, Any], stop_event: Any) -> None:
     _prepare_known_hosts(known_hosts)
     command = _ssh_base(key_file, known_hosts) + [
         "-n", "-T", "-R", f"80:127.0.0.1:{config.get('port', 18767)}",
-        "stable@" + HOST, "output=json",
+        "pro@" + HOST, "output=json",
     ]
     log_file.parent.mkdir(parents=True, exist_ok=True)
     failures = 0
