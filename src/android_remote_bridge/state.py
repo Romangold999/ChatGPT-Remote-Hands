@@ -79,9 +79,10 @@ class ReplayState:
                 os.unlink(temp_name)
 
     def accept(
-        self, *, sequence: int, jti: str, command_id: str, command_hash: str
+        self, *, sequence: int, jti: str, command_id: str, command_hash: str,
+        approval: str = "required",
     ) -> dict[str, Any] | None:
-        """Reserve the next command, or return its cached result on safe retry."""
+        """Reserve a command, replay a cached result, or authorize a pending approval."""
         with self._lock:
             data = self._read()
             seen = data["seen_jti"]
@@ -90,17 +91,27 @@ class ReplayState:
 
             if sequence == data["last_sequence"] and command_id == data["last_command_id"]:
                 if command_hash != data["last_command_hash"]:
-                    raise StateError("same command identity was reused with a different payload")
+                    raise StateError("command changed after it was submitted for approval")
                 cached = data["last_result"]
                 if cached is None:
                     raise StateError("command was interrupted before a result was saved")
+                if cached.get("status") == "awaiting_approval" and approval in ("approved", "rejected"):
+                    seen.append(jti)
+                    data["seen_jti"] = seen[-10_000:]
+                    data["last_result"] = None
+                    self._write(data)
+                    return None
+                if approval in ("approved", "rejected"):
+                    raise StateError("there is no pending approval for this command")
                 seen.append(jti)
                 data["seen_jti"] = seen[-10_000:]
                 self._write(data)
                 return cached
 
+            if approval in ("approved", "rejected"):
+                raise StateError("approval must follow a matching awaiting_approval result")
             if sequence <= data["last_sequence"]:
-                raise StateError("command sequence is not newer than the last completed command")
+                raise StateError("command sequence is not newer than the last command")
 
             seen.append(jti)
             data["seen_jti"] = seen[-10_000:]
@@ -123,7 +134,7 @@ class ReplayState:
                 raise StateError("result does not match the active command")
             if result.get("id") != command_id or result.get("sequence") != sequence:
                 raise StateError("result identity does not match the active command")
-            if result.get("status") not in {"completed", "failed", "timeout", "error", "interrupted"}:
+            if result.get("status") not in {"completed", "failed", "timeout", "error", "interrupted", "awaiting_approval", "cancelled"}:
                 raise StateError("only terminal results can be persisted")
             data["last_result"] = result
             self._write(data)
