@@ -48,6 +48,54 @@ class StateTests(unittest.TestCase):
                 ReplayState(path).accept(sequence=1,jti="token-3",command_id=COMMAND_ID,command_hash="different")
             self.assertIsNone(ReplayState(path).accept(sequence=3,jti="token-4",command_id="future",command_hash="hash-3"))
 
+    def test_pending_approval_can_only_be_approved_for_same_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            state = ReplayState(path)
+            self.assertIsNone(state.accept(
+                sequence=1, jti="request-token", command_id=COMMAND_ID,
+                command_hash="stable-command-hash", approval="required",
+            ))
+            pending = {
+                "id": COMMAND_ID, "sequence": 1, "status": "awaiting_approval"
+            }
+            state.complete(sequence=1, command_id=COMMAND_ID, result=pending)
+            self.assertIsNone(state.accept(
+                sequence=1, jti="approval-token", command_id=COMMAND_ID,
+                command_hash="stable-command-hash", approval="approved",
+            ))
+            completed = {
+                "id": COMMAND_ID, "sequence": 1, "status": "completed"
+            }
+            state.complete(sequence=1, command_id=COMMAND_ID, result=completed)
+            self.assertEqual(ReplayState(path).accept(
+                sequence=1, jti="duplicate-token", command_id=COMMAND_ID,
+                command_hash="stable-command-hash", approval="required",
+            ), completed)
+
+    def test_approval_cannot_change_command_or_skip_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            state = ReplayState(path)
+            with self.assertRaises(StateError):
+                state.accept(
+                    sequence=1, jti="early-approval", command_id=COMMAND_ID,
+                    command_hash="stable-command-hash", approval="approved",
+                )
+            state.accept(
+                sequence=1, jti="request-token", command_id=COMMAND_ID,
+                command_hash="stable-command-hash", approval="required",
+            )
+            state.complete(
+                sequence=1, command_id=COMMAND_ID,
+                result={"id": COMMAND_ID, "sequence": 1, "status": "awaiting_approval"},
+            )
+            with self.assertRaises(StateError):
+                state.accept(
+                    sequence=1, jti="changed-command", command_id=COMMAND_ID,
+                    command_hash="different-command-hash", approval="approved",
+                )
+
     def test_restart_marks_active_command_interrupted_without_rerunning(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "state.json"
