@@ -20,7 +20,7 @@ from android_remote_bridge.oidc import AuthenticationError, GitHubOIDCVerifier, 
 from android_remote_bridge.protocol import parse_command
 from android_remote_bridge.server import BridgeHandler
 from android_remote_bridge.state import ReplayState, StateError
-from android_remote_bridge.tunnel import _URL_PATTERN, _tunnel_event
+from android_remote_bridge.tunnel import _URL_PATTERN, _reconnect_delay, _tunnel_event
 
 COMMAND_ID = "test-command-001"
 
@@ -128,6 +128,9 @@ class LifecycleCLITests(unittest.TestCase):
 
 
 class TunnelTests(unittest.TestCase):
+    def test_reconnect_delay_uses_bounded_exponential_backoff(self):
+        self.assertEqual([_reconnect_delay(n) for n in range(7)], [5, 10, 20, 40, 80, 120, 120])
+
     def test_stable_tunnl_url_pattern(self):
         self.assertIsNotNone(_URL_PATTERN.fullmatch("https://brave-fox-7c41e09b.tunnl.gg"))
         self.assertIsNone(_URL_PATTERN.fullmatch("https://blue-river.trycloudflare.com"))
