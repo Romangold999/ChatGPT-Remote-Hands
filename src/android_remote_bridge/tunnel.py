@@ -167,6 +167,11 @@ def _tunnel_event(line: str) -> str | None:
     return None
 
 
+def _reconnect_delay(failures: int) -> int:
+    """Bounded exponential retry delay: 5, 10, 20, 40, 80, then 120 seconds."""
+    return min(5 * (2 ** max(0, min(failures, 5))), 120)
+
+
 def _run_loop(config: dict[str, Any], stop_event: Any) -> None:
     repository = config["repository"]
     _pid_file, log_file, url_file, key_file, known_hosts = _paths(config)
@@ -176,71 +181,119 @@ def _run_loop(config: dict[str, Any], stop_event: Any) -> None:
         "stable@" + HOST, "output=json",
     ]
     log_file.parent.mkdir(parents=True, exist_ok=True)
+    failures = 0
+
     while not stop_event["stop"]:
+        connection_started = time.monotonic()
+        child: subprocess.Popen[str] | None = None
         with log_file.open("a", encoding="utf-8", buffering=1) as log:
-            log.write("[tunnl.gg] starting stable SSH reverse tunnel\n")
-            child = subprocess.Popen(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-            )
-            stop_event["child"] = child
-            url: str | None = None
-            assert child.stdout is not None
-            for line in child.stdout:
-                log.write(line)
-                if url is None:
-                    candidate = _tunnel_event(line)
-                    if candidate:
-                        url = candidate
-                        healthy = False
-                        for _attempt in range(6):
-                            if _health_ok(url):
-                                healthy = True
+            log.write("[tunnl.gg] starting stable SSH reverse tunnel\\n")
+            try:
+                child = subprocess.Popen(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                )
+                stop_event["child"] = child
+                url: str | None = None
+                assert child.stdout is not None
+                for line in child.stdout:
+                    log.write(line)
+                    if url is None:
+                        candidate = _tunnel_event(line)
+                        if candidate:
+                            url = candidate
+                            healthy = False
+                            for _attempt in range(6):
+                                if _health_ok(url):
+                                    healthy = True
+                                    break
+                                if stop_event["stop"]:
+                                    break
+                                time.sleep(1)
+                            if healthy and not stop_event["stop"]:
+                                url_file.write_text(url + "\\n", encoding="utf-8")
+                                os.chmod(url_file, 0o600)
+                                try:
+                                    _publish_url(repository, url)
+                                except Exception as exc:
+                                    log.write(
+                                        "[tunnl.gg] URL publication failed; restarting SSH tunnel ("
+                                        + type(exc).__name__ + ")\\n"
+                                    )
+                                    child.terminate()
+                                    break
+                                log.write("[tunnl.gg] stable URL published to private GitHub repo\\n")
+                            else:
+                                log.write("[tunnl.gg] tunnel URL did not pass health check; reconnecting\\n")
+                                child.terminate()
                                 break
-                            if stop_event["stop"]:
-                                break
-                            time.sleep(1)
-                        if healthy:
-                            url_file.write_text(url + "\n", encoding="utf-8")
-                            os.chmod(url_file, 0o600)
-                            _publish_url(repository, url)
-                            log.write("[tunnl.gg] stable URL published to private GitHub repo\n")
-                        else:
-                            log.write("[tunnl.gg] tunnel URL did not pass health check; reconnecting\n")
-                            child.terminate()
-                            break
-                if stop_event["stop"]:
-                    break
-            if stop_event["stop"]:
-                try:
+                    if stop_event["stop"]:
+                        break
+            except Exception as exc:
+                log.write(
+                    "[tunnl.gg] supervisor iteration failed ("
+                    + type(exc).__name__ + "); will retry\\n"
+                )
+                if child is not None and child.poll() is None:
                     child.terminate()
-                except OSError:
-                    pass
-            child.wait()
-            stop_event["child"] = None
+            finally:
+                if child is not None:
+                    if stop_event["stop"] and child.poll() is None:
+                        child.terminate()
+                    try:
+                        child.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait()
+                stop_event["child"] = None
+
+            if not stop_event["stop"]:
+                connected_for = time.monotonic() - connection_started
+                if connected_for >= 300:
+                    failures = 0
+                else:
+                    failures += 1
+                delay = _reconnect_delay(failures - 1)
+                log.write(
+                    f"[tunnl.gg] SSH disconnected; reconnecting in {delay} seconds\\n"
+                )
+
         if not stop_event["stop"]:
-            with log_file.open("a", encoding="utf-8") as log:
-                log.write(f"[tunnl.gg] SSH exited ({child.returncode}); reconnecting in 5 seconds\n")
-            stop_event["wake"].wait(5)
+            stop_event["wake"].wait(delay)
             stop_event["wake"].clear()
 
 
-def _keepalive_loop(config: dict[str, Any], shutdown: Any) -> None:
+def _keepalive_loop(config: dict[str, Any], stop_event: Any) -> None:
     _pid, log_file, url_file, _key, _known = _paths(config)
-    while not shutdown.wait(55 * 60):
-        if not url_file.exists():
-            continue
-        url = url_file.read_text(encoding="utf-8").strip()
-        if url and not _health_ok(url):
+    interval = config.get("keepalive_interval_seconds", 55 * 60)
+    while not stop_event["shutdown"].wait(interval):
+        try:
+            if not url_file.exists():
+                continue
+            url = url_file.read_text(encoding="utf-8").strip()
+            if url and not _health_ok(url):
+                with log_file.open("a", encoding="utf-8") as log:
+                    log.write(
+                        "[tunnl.gg] keepalive health check failed; terminating stale SSH child for reconnect\\n"
+                    )
+                child = stop_event.get("child")
+                if child is not None and child.poll() is None:
+                    try:
+                        child.terminate()
+                    except OSError:
+                        pass
+        except OSError as exc:
             with log_file.open("a", encoding="utf-8") as log:
-                log.write("[tunnl.gg] keepalive health request failed; SSH reconnect loop remains active\\n")
-
+                log.write(
+                    "[tunnl.gg] keepalive check failed ("
+                    + type(exc).__name__ + ")\\n"
+                )
 
 def _worker(config_path: Path) -> None:
     config = load_config(config_path)
@@ -267,7 +320,7 @@ def _worker(config_path: Path) -> None:
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
     keepalive = threading.Thread(
-        target=_keepalive_loop, args=(config, stop_event["shutdown"]), daemon=True
+        target=_keepalive_loop, args=(config, stop_event), daemon=True
     )
     keepalive.start()
     _run_loop(config, stop_event)
