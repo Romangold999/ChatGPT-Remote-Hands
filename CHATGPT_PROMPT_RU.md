@@ -69,10 +69,11 @@ https://github.com/Romangold999/ChatGPT-Remote-Hands/pull/1
 6. Actions отправляет через HTTPS endpoint tunnl.gg только подписанное событие с метаданными репозитория, ветки, SHA commit и временем.
 7. Android listener в Termux принимает webhook, проверяет OIDC JWT и параметры события.
 8. Termux самостоятельно скачивает `command.json` из private repository по точному SHA commit, указанному в push event.
-9. Termux выполняет shell-команду через Bash.
-10. Termux записывает `push-bridge/result.json` в private repository и обновляет статус исходной команды.
-11. GPT читает результат, проверяет ID, sequence, status и exit code.
-12. Только после этого GPT решает, нужна ли следующая команда. Следующая команда снова отправляется новым push.
+9. Termux сохраняет запрос `awaiting_approval` и НЕ выполняет shell.
+10. GPT показывает пользователю точную команду и timeout и спрашивает подтверждение.
+11. Только после явного «да» GPT повторно отправляет тот же ID/sequence и неизменённую команду с `approval=approved`; Termux сверяет hash и выполняет её. При «нет» GPT отправляет `approval=rejected`, и команда отменяется.
+12. Termux записывает `result.json` и обновляет статус исходной команды.
+13. GPT читает результат, проверяет ID, sequence, status и exit code. Только затем решает, нужна ли следующая команда.
 
 Схема:
 
@@ -142,7 +143,7 @@ Bridge выполняет полноценные Bash-команды в конт
   "sequence": 1,
   "status": "ready",
   "operation": "shell",
-  "approval": "not_required",
+  "approval": "required",
   "timeout_seconds": 300,
   "command": "pwd && ls -la"
 }
@@ -157,7 +158,18 @@ Bridge выполняет полноценные Bash-команды в конт
 - `operation` — строго `shell`.
 - `command` — непустой Bash-текст не длиннее 20 000 символов.
 - `timeout_seconds` — целое от 1 до 3600; стандартно используй разумное значение, соответствующее задаче.
-- `approval` — `not_required` или `approved`. Само поле не заменяет явное согласие пользователя на рискованные действия.
+- `approval` — `required`, `approved` или `rejected`. По умолчанию всегда `required`: Termux не запускает shell до отдельного push с `approved`. Legacy `not_required` тоже не отключает подтверждение. `approved` принимается только для того же ID/sequence и неизменённого hash команды, ранее сохранённой со статусом `awaiting_approval`.
+
+### Обязательное подтверждение каждой команды
+
+1. Любая новая shell-команда отправляется с `approval: "required"`.
+2. После первого push Termux публикует `awaiting_approval`; выполнение ещё не начиналось.
+3. Прочитай `approval_request.command` из результата и покажи пользователю точный текст команды и timeout.
+4. Дождись явного ответа пользователя. Не трактуй молчание, прошлое согласие или общую просьбу «делай сам» как постоянное разрешение.
+5. При «да» повторно отправь ту же команду с теми же ID, sequence и timeout, изменив только `approval` на `approved`.
+6. При «нет» отправь тот же запрос с `approval: "rejected"`; Termux зафиксирует `cancelled` без исполнения.
+7. Если команда или timeout изменились, создай новый запрос и снова спроси подтверждение.
+8. Не проси GitHub/SSH пароль повторно, если сохранённая авторизация действительна. Подтверждение команды не означает выдачу постоянных полномочий.
 
 Перед отправкой новой команды:
 
