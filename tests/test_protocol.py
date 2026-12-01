@@ -11,7 +11,7 @@ def valid_payload(**overrides):
         "sequence": 1,
         "status": "ready",
         "operation": "shell",
-        "approval": "not_required",
+        "approval": "required",
         "timeout_seconds": 30,
         "command": "printf 'hello'",
     }
@@ -25,7 +25,7 @@ class ParseCommandTests(unittest.TestCase):
         self.assertEqual(command.operation, "shell")
         self.assertEqual(command.command, "printf 'hello'")
         self.assertEqual(command.sequence, 1)
-        self.assertEqual(command.approval, "not_required")
+        self.assertEqual(command.approval, "required")
 
     def test_accepts_string_payload(self):
         self.assertEqual(parse_command(valid_payload().decode()).version, 1)

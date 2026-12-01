@@ -8,9 +8,9 @@
 4. Termux listener проверяет RS256/JWKS, issuer, audience, repository, ref, event_name=push, временные claims и jti.
 5. Termux по точному SHA получает command.json через GitHub Contents API с локальной авторизацией GitHub CLI.
 6. Persistent replay/sequence state защищает от повторного исполнения и конкурентных команд.
-7. Worker выполняет bash -lc в HOME Termux с timeout.
-8. Termux записывает result.json и подтверждает статус command.json через GitHub Contents API.
-9. ChatGPT читает result.json, сверяет ID/sequence/status и решает, нужна ли следующая команда.
+7. До запуска shell Termux публикует `awaiting_approval` и ждёт отдельный push с теми же ID, sequence, командой и timeout, но `approval=approved`; `rejected` фиксирует отмену.\n8. Worker выполняет bash -lc в HOME Termux с timeout.
+9. Termux записывает result.json и подтверждает статус command.json через GitHub Contents API.
+10. ChatGPT читает result.json, сверяет ID/sequence/status и решает, нужна ли следующая команда.
 
 Новая команда поступает только по push event. HTTP 202 означает принятие события, а не завершение shell execution. Туннельный health ping поддерживает доступность соединения.
 
@@ -23,7 +23,7 @@
 - ReplayState: атомарный persistent state, replay protection, idempotent result cache.
 - Executor: subprocess.run(["bash","-lc", command]) с timeout, stdout, stderr и exit code.
 - Lifecycle CLI: start/stop/status/logs для listener.
-- Tunnel manager: отдельный SSH reverse tunnel supervisor, stable URL, pinned host key, reconnect и health keepalive.
+- Tunnel manager: отдельный SSH reverse tunnel supervisor, stable URL, pinned host key, bounded exponential reconnect backoff, health keepalive и принудительное завершение зависшего SSH child при провале health check.
 - Operational template: push-triggered workflow, command/result mailbox, tunnel-url.txt.
 - Installer: native Termux ARM64 bootstrap, private repo, GitHub CLI authorization, dedicated SSH key, tunnel registration.
 

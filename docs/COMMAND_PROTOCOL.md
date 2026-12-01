@@ -30,7 +30,7 @@ Webhook отвечает 202 Accepted сразу после постановки
   "sequence": 1,
   "status": "ready",
   "operation": "shell",
-  "approval": "not_required",
+  "approval": "required",
   "timeout_seconds": 300,
   "command": "pwd && ls -la"
 }
@@ -44,7 +44,7 @@ Webhook отвечает 202 Accepted сразу после постановки
 - operation: строго shell.
 - command: полноценная shell-команда для Bash, не более 20 000 символов.
 - timeout_seconds: от 1 до 3600, по умолчанию 300.
-- approval: not_required или approved. Это декларация состояния согласования, а не самостоятельный механизм подтверждения.
+- approval: required, approved или rejected. По умолчанию required. Termux сохраняет awaiting_approval и не запускает shell. После явного согласия пользователя GPT повторно отправляет тот же ID/sequence и неизменённую команду с approval=approved. При отказе — approval=rejected. Termux проверяет, что hash команды совпадает с ранее запрошенным; предварительное approval=approved без ожидающего запроса отклоняется. Legacy not_required также не отключает подтверждение.
 
 ## Формат результата
 
@@ -63,9 +63,9 @@ Webhook отвечает 202 Accepted сразу после постановки
 }
 ~~~
 
-status может быть completed, failed, timeout или error. Stdout и stderr ограничиваются последними 100 000 символами каждый. Для передачи больших файлов нужен отдельный потоковый протокол; не помещай бинарные файлы в JSON mailbox.
+status может быть awaiting_approval, cancelled, completed, failed, timeout, error или interrupted. awaiting_approval и cancelled не означают выполнение shell-команды. Stdout и stderr ограничиваются последними 100 000 символами каждый. Для передачи больших файлов нужен отдельный потоковый протокол; не помещай бинарные файлы в JSON mailbox.
 
-## Аутентификация и защита от повторов
+## Подтверждение выполнения\n\nКаждая новая shell-команда требует явного подтверждения в диалоге ChatGPT. Первое событие только сохраняет запрос и публикует результат awaiting_approval с точным текстом команды и timeout; shell не запускается. После ответа пользователя «да» GPT повторно отправляет ту же команду с approval=approved. После «нет» — approval=rejected, и Termux фиксирует cancelled без исполнения. Изменение текста команды, timeout, ID или sequence между запросом и подтверждением запрещено.\n\nПодтверждение действует только на одну конкретную команду. Оно не сохраняет универсальное разрешение на произвольный shell и не требует повторного ввода GitHub/SSH паролей.\n\n## Аутентификация и защита от повторов
 
 Listener проверяет:
 1. RS256-подпись JWT по опубликованному GitHub JWKS.

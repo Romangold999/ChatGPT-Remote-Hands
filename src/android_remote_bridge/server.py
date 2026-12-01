@@ -145,6 +145,46 @@ def _republish_cached(server: ThreadingHTTPServer, result: dict[str, Any]) -> No
         server.busy_lock.release()  # type: ignore[attr-defined]
 
 
+def _finish_approval(
+    server: ThreadingHTTPServer, command: Command, status: str
+) -> None:
+    """Persist an approval request or rejection without executing shell code."""
+    try:
+        finished = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        result: dict[str, Any] = {
+            "version": 1,
+            "id": command.command_id,
+            "sequence": command.sequence,
+            "status": status,
+            "started_at": None,
+            "finished_at": finished,
+            "exit_code": 125,
+            "stdout": "",
+            "stderr": "",
+            "error": (
+                "Awaiting explicit user confirmation; command was not executed."
+                if status == "awaiting_approval"
+                else "User rejected this command; it was not executed."
+            ),
+        }
+        if status == "awaiting_approval":
+            result["approval_request"] = {
+                "command": command.command,
+                "timeout_seconds": command.timeout_seconds,
+                "instruction": "Ask the user to approve or reject this exact command.",
+            }
+        server.replay_state.complete(  # type: ignore[attr-defined]
+            sequence=command.sequence, command_id=command.command_id, result=result
+        )
+        server.last_result = result  # type: ignore[attr-defined]
+        _publish_result(server, result)
+        LOG.info("command %s is %s; shell execution was skipped", command.command_id, status)
+    except Exception:
+        LOG.exception("could not publish approval state for %s", command.command_id)
+    finally:
+        server.busy_lock.release()  # type: ignore[attr-defined]
+
+
 def _run_command(server: ThreadingHTTPServer, command: Command, command_hash: str) -> None:
     try:
         result = execute(command)
@@ -246,12 +286,23 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 token, config["repository"], COMMAND_PATH, commit
             )
             command = parse_command(raw_command)
-            command_hash = hashlib.sha256(raw_command).hexdigest()
+            fingerprint = {
+                "version": command.version,
+                "id": command.command_id,
+                "sequence": command.sequence,
+                "operation": command.operation,
+                "command": command.command,
+                "timeout_seconds": command.timeout_seconds,
+            }
+            command_hash = hashlib.sha256(
+                json.dumps(fingerprint, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
             cached = self.server.replay_state.accept(  # type: ignore[attr-defined]
                 sequence=command.sequence,
                 jti=claims["jti"],
                 command_id=command.command_id,
                 command_hash=command_hash,
+                approval=command.approval,
             )
             if cached is not None:
                 threading.Thread(
@@ -260,15 +311,27 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 acquired = False  # the republish worker now owns the mailbox lock
                 self._reply(200, {"status": "duplicate", "id": command.command_id})
                 return
-            threading.Thread(
-                target=_run_command,
-                args=(self.server, command, command_hash),
-                daemon=True,
-            ).start()
+
+            if command.approval == "approved":
+                target = _run_command
+                response_status = "accepted"
+            elif command.approval == "rejected":
+                target = _finish_approval
+                response_status = "cancelled"
+            else:
+                target = _finish_approval
+                response_status = "awaiting_approval"
+
+            args = (
+                (self.server, command, command_hash)
+                if target is _run_command
+                else (self.server, command, response_status)
+            )
+            threading.Thread(target=target, args=args, daemon=True).start()
             acquired = False  # the worker now owns and releases the mailbox lock
             self._reply(
                 202,
-                {"status": "accepted", "id": command.command_id, "sequence": command.sequence},
+                {"status": response_status, "id": command.command_id, "sequence": command.sequence},
             )
         except (UnicodeDecodeError, json.JSONDecodeError):
             if acquired:

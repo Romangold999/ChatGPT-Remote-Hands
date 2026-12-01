@@ -20,15 +20,15 @@ from android_remote_bridge.oidc import AuthenticationError, GitHubOIDCVerifier, 
 from android_remote_bridge.protocol import parse_command
 from android_remote_bridge.server import BridgeHandler
 from android_remote_bridge.state import ReplayState, StateError
-from android_remote_bridge.tunnel import _URL_PATTERN, _tunnel_event
+from android_remote_bridge.tunnel import _URL_PATTERN, _reconnect_delay, _tunnel_event
 
 COMMAND_ID = "test-command-001"
 
 
-def command_envelope(sequence: int = 1) -> bytes:
+def command_envelope(sequence: int = 1, approval: str = "required") -> bytes:
     return json.dumps({
         "version": 1, "id": COMMAND_ID, "sequence": sequence,
-        "status": "ready", "operation": "shell", "approval": "not_required",
+        "status": "ready", "operation": "shell", "approval": approval,
         "timeout_seconds": 10, "command": "printf 'push-mode-ok'",
     }).encode()
 
@@ -47,6 +47,54 @@ class StateTests(unittest.TestCase):
             with self.assertRaises(StateError):
                 ReplayState(path).accept(sequence=1,jti="token-3",command_id=COMMAND_ID,command_hash="different")
             self.assertIsNone(ReplayState(path).accept(sequence=3,jti="token-4",command_id="future",command_hash="hash-3"))
+
+    def test_pending_approval_can_only_be_approved_for_same_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            state = ReplayState(path)
+            self.assertIsNone(state.accept(
+                sequence=1, jti="request-token", command_id=COMMAND_ID,
+                command_hash="stable-command-hash", approval="required",
+            ))
+            pending = {
+                "id": COMMAND_ID, "sequence": 1, "status": "awaiting_approval"
+            }
+            state.complete(sequence=1, command_id=COMMAND_ID, result=pending)
+            self.assertIsNone(state.accept(
+                sequence=1, jti="approval-token", command_id=COMMAND_ID,
+                command_hash="stable-command-hash", approval="approved",
+            ))
+            completed = {
+                "id": COMMAND_ID, "sequence": 1, "status": "completed"
+            }
+            state.complete(sequence=1, command_id=COMMAND_ID, result=completed)
+            self.assertEqual(ReplayState(path).accept(
+                sequence=1, jti="duplicate-token", command_id=COMMAND_ID,
+                command_hash="stable-command-hash", approval="required",
+            ), completed)
+
+    def test_approval_cannot_change_command_or_skip_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            state = ReplayState(path)
+            with self.assertRaises(StateError):
+                state.accept(
+                    sequence=1, jti="early-approval", command_id=COMMAND_ID,
+                    command_hash="stable-command-hash", approval="approved",
+                )
+            state.accept(
+                sequence=1, jti="request-token", command_id=COMMAND_ID,
+                command_hash="stable-command-hash", approval="required",
+            )
+            state.complete(
+                sequence=1, command_id=COMMAND_ID,
+                result={"id": COMMAND_ID, "sequence": 1, "status": "awaiting_approval"},
+            )
+            with self.assertRaises(StateError):
+                state.accept(
+                    sequence=1, jti="changed-command", command_id=COMMAND_ID,
+                    command_hash="different-command-hash", approval="approved",
+                )
 
     def test_restart_marks_active_command_interrupted_without_rerunning(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -128,6 +176,9 @@ class LifecycleCLITests(unittest.TestCase):
 
 
 class TunnelTests(unittest.TestCase):
+    def test_reconnect_delay_uses_bounded_exponential_backoff(self):
+        self.assertEqual([_reconnect_delay(n) for n in range(7)], [5, 10, 20, 40, 80, 120, 120])
+
     def test_stable_tunnl_url_pattern(self):
         self.assertIsNotNone(_URL_PATTERN.fullmatch("https://brave-fox-7c41e09b.tunnl.gg"))
         self.assertIsNone(_URL_PATTERN.fullmatch("https://blue-river.trycloudflare.com"))
@@ -156,7 +207,7 @@ class ListenerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), BridgeHandler)
-        self.server.verifier = type("Verifier", (), {"verify": lambda _self, _token: {"jti":"test-jti"}})()
+        self.server.verifier = type("Verifier", (), {"verify": lambda _self, _token: {"jti":str(time.time_ns())}})()
         self.server.replay_state = ReplayState(Path(self.tmp.name) / "state.json")
         self.server.bridge_config = {"repository":"owner/private-repo","ref":"refs/heads/push-bridge","branch":"main"}
         self.server.busy_lock = threading.Lock()
@@ -198,21 +249,44 @@ class ListenerTests(unittest.TestCase):
             urllib.request.urlopen(request, timeout=3)
         self.assertEqual(error.exception.code, 401)
 
-    def test_webhook_accepts_event_then_executes_mailbox_command(self):
-        raw = command_envelope()
-        with patch("android_remote_bridge.server._github_token", return_value="test-token"), \
-             patch("android_remote_bridge.server._get_contents", return_value=(raw, "blob-sha")), \
-             patch("android_remote_bridge.server._publish_result") as publish:
+    def test_webhook_requires_confirmation_before_shell_execution(self):
+        pending = command_envelope(approval="required")
+        approved = command_envelope(approval="approved")
+        patch_token = patch("android_remote_bridge.server._github_token", return_value="test-token")
+        patch_contents = patch(
+            "android_remote_bridge.server._get_contents",
+            side_effect=[(pending, "blob-1"), (approved, "blob-2")],
+        )
+        patch_publish = patch("android_remote_bridge.server._publish_result")
+        with patch_token, patch_contents, patch_publish as publish:
+            with self.post() as response:
+                payload = json.loads(response.read())
+                self.assertEqual(response.status, 202)
+            self.assertEqual(payload["status"], "awaiting_approval")
+            deadline = time.time() + 3
+            while time.time() < deadline and (
+                self.server.last_result is None
+                or self.server.last_result["status"] != "awaiting_approval"
+            ):
+                time.sleep(0.02)
+            self.assertEqual(self.server.last_result["status"], "awaiting_approval")
+            self.assertEqual(
+                self.server.last_result["approval_request"]["command"],
+                "printf 'push-mode-ok'",
+            )
+
             with self.post() as response:
                 payload = json.loads(response.read())
                 self.assertEqual(response.status, 202)
             self.assertEqual(payload["status"], "accepted")
             deadline = time.time() + 3
-            while time.time() < deadline and self.server.last_result is None:
+            while time.time() < deadline and (
+                self.server.last_result is None
+                or self.server.last_result["status"] != "completed"
+            ):
                 time.sleep(0.02)
-            self.assertIsNotNone(self.server.last_result)
             self.assertEqual(self.server.last_result["stdout"], "push-mode-ok")
-            publish.assert_called_once()
+            self.assertEqual(publish.call_count, 2)
 
     def test_event_rejects_wrong_repository(self):
         with self.assertRaises(urllib.error.HTTPError) as error:

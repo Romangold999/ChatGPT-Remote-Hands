@@ -78,9 +78,9 @@ def parse_command(payload: bytes | str) -> Command:
         raise ProtocolError("command must be a non-empty string")
     if len(command) > MAX_COMMAND_CHARS:
         raise ProtocolError("command text exceeds 20000 characters")
-    approval = data.get("approval", "not_required")
-    if approval not in ("not_required", "approved"):
-        raise ProtocolError("approval must be not_required or approved")
+    approval = data.get("approval", "required")
+    if approval not in ("required", "approved", "rejected", "not_required"):
+        raise ProtocolError("approval must be required, approved, or rejected")
     timeout = data.get("timeout_seconds", 300)
     if type(timeout) is not int or not MIN_TIMEOUT_SECONDS <= timeout <= MAX_TIMEOUT_SECONDS:
         raise ProtocolError("timeout_seconds must be between 1 and 3600")
