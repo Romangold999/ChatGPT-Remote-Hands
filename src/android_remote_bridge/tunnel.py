@@ -187,7 +187,7 @@ def _run_loop(config: dict[str, Any], stop_event: Any) -> None:
         connection_started = time.monotonic()
         child: subprocess.Popen[str] | None = None
         with log_file.open("a", encoding="utf-8", buffering=1) as log:
-            log.write("[tunnl.gg] starting stable SSH reverse tunnel\\n")
+            log.write("[tunnl.gg] starting stable SSH reverse tunnel\n")
             try:
                 child = subprocess.Popen(
                     command,
@@ -217,20 +217,20 @@ def _run_loop(config: dict[str, Any], stop_event: Any) -> None:
                                     break
                                 time.sleep(1)
                             if healthy and not stop_event["stop"]:
-                                url_file.write_text(url + "\\n", encoding="utf-8")
+                                url_file.write_text(url + "\n", encoding="utf-8")
                                 os.chmod(url_file, 0o600)
                                 try:
                                     _publish_url(repository, url)
                                 except Exception as exc:
                                     log.write(
                                         "[tunnl.gg] URL publication failed; restarting SSH tunnel ("
-                                        + type(exc).__name__ + ")\\n"
+                                        + type(exc).__name__ + ")\n"
                                     )
                                     child.terminate()
                                     break
-                                log.write("[tunnl.gg] stable URL published to private GitHub repo\\n")
+                                log.write("[tunnl.gg] stable URL published to private GitHub repo\n")
                             else:
-                                log.write("[tunnl.gg] tunnel URL did not pass health check; reconnecting\\n")
+                                log.write("[tunnl.gg] tunnel URL did not pass health check; reconnecting\n")
                                 child.terminate()
                                 break
                     if stop_event["stop"]:
@@ -238,7 +238,7 @@ def _run_loop(config: dict[str, Any], stop_event: Any) -> None:
             except Exception as exc:
                 log.write(
                     "[tunnl.gg] supervisor iteration failed ("
-                    + type(exc).__name__ + "); will retry\\n"
+                    + type(exc).__name__ + "); will retry\n"
                 )
                 if child is not None and child.poll() is None:
                     child.terminate()
@@ -261,7 +261,7 @@ def _run_loop(config: dict[str, Any], stop_event: Any) -> None:
                     failures += 1
                 delay = _reconnect_delay(failures - 1)
                 log.write(
-                    f"[tunnl.gg] SSH disconnected; reconnecting in {delay} seconds\\n"
+                    f"[tunnl.gg] SSH disconnected; reconnecting in {delay} seconds\n"
                 )
 
         if not stop_event["stop"]:
@@ -280,7 +280,7 @@ def _keepalive_loop(config: dict[str, Any], stop_event: Any) -> None:
             if url and not _health_ok(url):
                 with log_file.open("a", encoding="utf-8") as log:
                     log.write(
-                        "[tunnl.gg] keepalive health check failed; terminating stale SSH child for reconnect\\n"
+                        "[tunnl.gg] keepalive health check failed; terminating stale SSH child for reconnect\n"
                     )
                 child = stop_event.get("child")
                 if child is not None and child.poll() is None:
@@ -292,7 +292,7 @@ def _keepalive_loop(config: dict[str, Any], stop_event: Any) -> None:
             with log_file.open("a", encoding="utf-8") as log:
                 log.write(
                     "[tunnl.gg] keepalive check failed ("
-                    + type(exc).__name__ + ")\\n"
+                    + type(exc).__name__ + ")\n"
                 )
 
 def _worker(config_path: Path) -> None:
