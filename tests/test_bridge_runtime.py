@@ -18,7 +18,7 @@ from android_remote_bridge.cli import show_logs, status
 from android_remote_bridge.executor import execute
 from android_remote_bridge.oidc import AuthenticationError, GitHubOIDCVerifier, OIDCPolicy
 from android_remote_bridge.protocol import parse_command
-from android_remote_bridge.server import BridgeHandler
+from android_remote_bridge.server import BridgeHandler, _publish_result
 from android_remote_bridge.state import ReplayState, StateError
 from android_remote_bridge.tunnel import _URL_PATTERN, _reconnect_delay, _tunnel_event
 
@@ -189,12 +189,39 @@ class TunnelTests(unittest.TestCase):
         self.assertIsNone(_tunnel_event(json.dumps({"event":"request","url":url})))
 
 
+class PublicationTests(unittest.TestCase):
+    def test_result_publication_does_not_read_or_rewrite_command_mailbox(self):
+        server = type("Server", (), {
+            "bridge_config": {
+                "repository": "owner/private-repo",
+                "branch": "push-bridge",
+            }
+        })()
+        result = {
+            "id": COMMAND_ID,
+            "sequence": 1,
+            "status": "completed",
+            "exit_code": 0,
+            "stdout": "ok",
+            "stderr": "",
+            "error": None,
+        }
+        with patch("android_remote_bridge.server._github_token", return_value="token"):
+            with patch("android_remote_bridge.server._put_contents") as put_contents:
+                with patch("android_remote_bridge.server._get_contents") as get_contents:
+                    _publish_result(server, result)
+        put_contents.assert_called_once()
+        get_contents.assert_not_called()
+
+
 class WorkflowTemplateTests(unittest.TestCase):
     def test_workflow_only_sends_signed_push_event(self):
         path = Path(__file__).parents[1] / "templates" / "operational-repo" / ".github" / "workflows" / "push-bridge.yml"
         workflow = path.read_text(encoding="utf-8")
         self.assertIn("audience=termux-push-bridge", workflow)
         self.assertIn('"after": os.environ["GITHUB_SHA"]', workflow)
+        self.assertIn('"command": command', workflow)
+        self.assertIn('command = json.load(stream)', workflow)
         self.assertIn("contents: read", workflow)
         self.assertIn("id-token: write", workflow)
         self.assertNotIn("contents: write", workflow)
@@ -287,6 +314,31 @@ class ListenerTests(unittest.TestCase):
                 time.sleep(0.02)
             self.assertEqual(self.server.last_result["stdout"], "push-mode-ok")
             self.assertEqual(publish.call_count, 2)
+
+    def test_webhook_uses_command_embedded_in_authenticated_event(self):
+        event = {
+            "repository": "owner/private-repo",
+            "ref": "refs/heads/push-bridge",
+            "after": "b" * 40,
+            "timestamp": int(time.time()),
+            "command": json.loads(command_envelope().decode("utf-8")),
+        }
+        event["command"]["command"] = "printf '" + ("x" * 10_000) + "'"
+        with patch("android_remote_bridge.server._github_token", return_value="unused"):
+            with patch("android_remote_bridge.server._get_contents") as get_contents:
+                with patch("android_remote_bridge.server._publish_result"):
+                    with self.post(event) as response:
+                        payload = json.loads(response.read())
+                        self.assertEqual(response.status, 202)
+                    self.assertEqual(payload["status"], "awaiting_approval")
+                    deadline = time.time() + 3
+                    while time.time() < deadline and (
+                        self.server.last_result is None
+                        or self.server.last_result["status"] != "awaiting_approval"
+                    ):
+                        time.sleep(0.02)
+                    self.assertEqual(self.server.last_result["status"], "awaiting_approval")
+                    get_contents.assert_not_called()
 
     def test_event_rejects_wrong_repository(self):
         with self.assertRaises(urllib.error.HTTPError) as error:
