@@ -6,10 +6,10 @@ Bridge получает команды по push-событиям GitHub Actions
 
 1. GPT записывает push-bridge/command.json со статусом ready в личный private operational repository.
 2. Push в ветке push-bridge по пути push-bridge/command.json запускает GitHub Actions.
-3. Workflow checkout-ит точный commit SHA, получает короткоживущий GitHub Actions OIDC JWT с audience termux-push-bridge и отправляет на туннель событие с metadata и точным command.json из этого checkout.
-4. Termux проверяет JWT и валидирует вложенный command.json без дополнительного Contents API GET. Для старых workflow остаётся fallback чтения команды по SHA.
+3. Workflow checkout-ит точный commit SHA, получает короткоживущий GitHub Actions OIDC JWT с audience termux-push-bridge и отправляет на туннель только событие: repository, ref, after (SHA коммита), timestamp.
+4. Termux проверяет JWT и событие, затем сам один раз получает command.json из GitHub по точному SHA события.
 5. Termux выполняет bash -lc с командой в домашнем каталоге Termux с заданным timeout.
-6. Termux публикует push-bridge/result.json через GitHub Contents API. result.json — авторитетный статус; command.json не переписывается после исполнения, чтобы не запускать лишний Actions workflow.
+6. Termux публикует push-bridge/result.json через GitHub Contents API и меняет статус команды с ready на конечный статус.
 7. GPT читает result.json, проверяет id и sequence, анализирует stdout/stderr/exit code и при необходимости отправляет следующую команду новым push-событием.
 
 Webhook отвечает 202 Accepted сразу после постановки команды в локальный worker. Это означает только принятие события, а не завершение команды. GitHub Actions не ждёт shell-команду и не публикует результат вместо Termux.

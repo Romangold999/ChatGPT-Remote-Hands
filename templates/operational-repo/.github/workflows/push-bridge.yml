@@ -57,16 +57,11 @@ jobs:
 
           python3 - <<'PY' > /tmp/bridge-event.json
           import json, os, time
-          with open("push-bridge/command.json", encoding="utf-8") as stream:
-              command = json.load(stream)
-          if command.get("version") != 1 or command.get("status") != "ready":
-              raise SystemExit("command envelope is not ready")
           print(json.dumps({
               "repository": os.environ["GITHUB_REPOSITORY"],
               "ref": os.environ["GITHUB_REF"],
               "after": os.environ["GITHUB_SHA"],
               "timestamp": int(time.time()),
-              "command": command,
           }, separators=(",", ":")))
           PY
 

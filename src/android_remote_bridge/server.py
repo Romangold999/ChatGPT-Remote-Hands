@@ -105,12 +105,6 @@ def _put_contents(
 
 
 def _publish_result(server: ThreadingHTTPServer, result: dict[str, Any]) -> None:
-    """Publish the result only; result.json is the authoritative completion record.
-
-    Do not rewrite command.json after execution: that creates an unnecessary
-    GitHub push/Actions run for every acknowledgement and adds two API calls.
-    Replay protection and the matching result ID/sequence make this safe.
-    """
     config = server.bridge_config  # type: ignore[attr-defined]
     token = _github_token()
     repository = config["repository"]
@@ -121,6 +115,25 @@ def _publish_result(server: ThreadingHTTPServer, result: dict[str, Any]) -> None
         (json.dumps(result, ensure_ascii=False, indent=2) + "\n").encode(),
         "Bridge result " + command_id, branch,
     )
+    try:
+        raw, sha = _get_contents(token, repository, COMMAND_PATH, branch)
+        command_data = json.loads(raw.decode("utf-8"))
+        if command_data.get("id") == command_id and command_data.get("status") == "ready":
+            command_data["status"] = result["status"]
+            command_data["completed_at"] = result["finished_at"]
+            _github_request(
+                token, "PUT", f"/repos/{repository}/contents/{COMMAND_PATH}",
+                {
+                    "message": "Acknowledge Bridge command " + command_id,
+                    "content": base64.b64encode(
+                        (json.dumps(command_data, ensure_ascii=False, indent=2) + "\n").encode()
+                    ).decode("ascii"),
+                    "sha": sha,
+                    "branch": branch,
+                },
+            )
+    except Exception:
+        LOG.exception("command acknowledgement failed after result publication")
 
 
 def _republish_cached(server: ThreadingHTTPServer, result: dict[str, Any]) -> None:
@@ -230,7 +243,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         except ValueError:
             self._reply(400, {"error": "invalid_content_length"})
             return
-        if length < 1 or length > 80 * 1024:
+        if length < 1 or length > 8192:
             self._reply(413, {"error": "event_size_invalid"})
             return
         auth = self.headers.get("Authorization", "")
@@ -268,22 +281,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 return
             acquired = True
 
-            # New dispatchers include the exact command from the checked-out
-            # commit in the OIDC-authenticated event, avoiding a second GitHub
-            # Contents API round trip. Keep the SHA-fetch fallback for older
-            # installed workflows during a rolling upgrade.
-            command_payload = event.get("command")
-            if command_payload is None:
-                token = _github_token()
-                raw_command, _sha = _get_contents(
-                    token, config["repository"], COMMAND_PATH, commit
-                )
-            else:
-                if not isinstance(command_payload, dict):
-                    raise ProtocolError("event command must be an object")
-                raw_command = json.dumps(
-                    command_payload, ensure_ascii=False, separators=(",", ":")
-                ).encode("utf-8")
+            token = _github_token()
+            raw_command, _sha = _get_contents(
+                token, config["repository"], COMMAND_PATH, commit
+            )
             command = parse_command(raw_command)
             fingerprint = {
                 "version": command.version,
