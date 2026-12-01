@@ -323,6 +323,7 @@ class ListenerTests(unittest.TestCase):
             "timestamp": int(time.time()),
             "command": json.loads(command_envelope().decode("utf-8")),
         }
+        event["command"]["command"] = "printf '" + ("x" * 10_000) + "'"
         with patch("android_remote_bridge.server._github_token", return_value="unused"):
             with patch("android_remote_bridge.server._get_contents") as get_contents:
                 with patch("android_remote_bridge.server._publish_result"):
